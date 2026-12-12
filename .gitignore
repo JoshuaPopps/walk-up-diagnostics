@@ -1,0 +1,11 @@
+# Report outputs - never commit a real machine's report
+WalkUp-Report-*.html
+WalkUp-Report-*.json
+WalkUp-Summary-*.txt
+WalkUp-Optimize-*.txt
+PC-Health-Report-*.html
+PC-Health-Report-*.json
+PC-Health-Summary-*.txt
+PC-Health-Optimize-*.txt
+Sample-Report.html
+*.zip
