@@ -1,6 +1,10 @@
 # Walk-Up Diagnostics
 
+[![CI](https://github.com/JoshuaPopps/walk-up-diagnostics/actions/workflows/ci.yml/badge.svg)](https://github.com/JoshuaPopps/walk-up-diagnostics/actions/workflows/ci.yml)
+
 *Ticket-ready in three minutes.*
+
+![Walk-Up Diagnostics report](docs/walkup-demo.png)
 
 A read-only diagnostics tool for a Windows PC, built for service-desk
 work: walk up to the problem computer with a USB stick, run one check,
@@ -35,6 +39,11 @@ points you at the right vendor tool for the deep hardware test.
 - On HP, Lenovo, and Dell machines: the vendor diagnostics tool,
   whether it is installed, the boot-diagnostics key, and the serial
   number for warranty lookup
+- Service-desk pack: printers + spooler + stuck jobs, OneDrive state,
+  domain trust (secure channel), Group Policy freshness, user profile
+  size, expired/expiring certificates, time-sync offset (Kerberos
+  limit), camera + microphone presence, pending-reboot reasons named,
+  Windows Update last successful scan
 - A health score (0-100) and a plain-language "likely causes" section
   naming the next step for each finding
 
@@ -101,6 +110,10 @@ could not measure in time as "not measured" rather than stalling.
 - v3.3 — OEM diagnostics pointer (HP / Lenovo / Dell), report-folder
   fallback for locked-down profiles, `-CheckOnly` pilot mode.
 - v3.4 — renamed Walk-Up Diagnostics.
+- v3.5 — service-desk checks pack (printers, OneDrive, domain trust,
+  Group Policy, profile size, certificates, time sync, camera/mic,
+  reboot reasons, update scan age); "fixed since last run" compare
+  line; CI (PSScriptAnalyzer) + Pester tests.
 
 ## Licence
 

@@ -18,7 +18,7 @@
     Right-click the file -> "Run with PowerShell"
     (or from an admin prompt: powershell -ExecutionPolicy Bypass -File .\WalkUp-Diagnostics.ps1)
 
-  What it checks (v3.4 - ideas stolen from Windows Admin Center, Tactical RMM,
+  What it checks (v3.5 - ideas stolen from Windows Admin Center, Tactical RMM,
   Action1, MeshCentral, Sysinternals PsTools, CrystalDiskInfo, WhoCrashed):
     System info, serial + BIOS, Windows install date + activation, uptime
     (flagged if over 30 days), CPU / RAM load, memory errors (per-stick
@@ -37,6 +37,13 @@
     scheduled tasks (last 7 days), top processes, battery health (wear %,
     cycles, charge), Windows Defender status + last scan dates, graphics
     (GPU status, driver age, load snapshot, NVIDIA temp via nvidia-smi).
+    Service-desk pack (v3.5): printers + spooler + stuck jobs, OneDrive
+    account/process/known-folder state, domain trust (secure channel),
+    Group Policy last application, user profile size, certificates
+    expired or expiring within 30 days, time sync offset (Kerberos
+    breaks at 5 minutes of skew), camera + microphone presence,
+    pending-reboot reasons named, Windows Update last successful
+    scan/install times.
     Also writes a plain-text ticket summary next to the report, and with
     -DiskScan lists the largest folders on the system drive.
 
@@ -675,10 +682,19 @@ $rebootKeys = @(
     'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
 )
 $pendingReboot = $false
-if (Test-Path $rebootKeys[0]) { $pendingReboot = $true }
-if (Test-Path $rebootKeys[1]) { $pendingReboot = $true }
+$rebootReasons = @()
+if (Test-Path $rebootKeys[0]) { $pendingReboot = $true; $rebootReasons += 'Component Based Servicing (CBS)' }
+if (Test-Path $rebootKeys[1]) { $pendingReboot = $true; $rebootReasons += 'Windows Update' }
 $pendingRename = Safe { (Get-ItemProperty $rebootKeys[2] -Name PendingFileRenameOperations -ErrorAction Stop) -ne $null }
-if ($pendingRename) { $pendingReboot = $true }
+if ($pendingRename) { $pendingReboot = $true; $rebootReasons += 'Pending file rename operations' }
+# SCCM/ConfigMgr client keeps its own reboot-pending flag. No client
+# means the namespace does not exist and Safe returns null.
+$sccmReboot = Safe {
+    $ccmUtil = [wmiclass]'\\.\root\ccm\ClientSDK:CCM_ClientUtilities'
+    $ccmResult = $ccmUtil.DetermineIfRebootPending()
+    [bool]$ccmResult.RebootPending
+}
+if ($sccmReboot) { $pendingReboot = $true; $rebootReasons += 'SCCM/ConfigMgr client' }
 $pendingUpdates = $null
 $updTimedOut = $false
 try {
@@ -705,23 +721,36 @@ $failedUpd = Safe {
         -MaxEvents 100 -ErrorAction Stop
 }
 $failedUpdCount = if ($failedUpd) { $failedUpd.Count } else { 0 }
+# Last successful update scan/install. A machine that has not completed
+# a scan in weeks is not patched, whatever the pending count says.
+$wuDetectText = Safe { (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\Results\Detect' -Name LastSuccessTime -ErrorAction Stop).LastSuccessTime }
+$wuInstallText = Safe { (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\Results\Install' -Name LastSuccessTime -ErrorAction Stop).LastSuccessTime }
+$wuDetect = Safe { [datetime]::Parse("$wuDetectText") }
+$wuInstall = Safe { [datetime]::Parse("$wuInstallText") }
+$wuDetectAgeDays = if ($wuDetect) { [math]::Round(($now - $wuDetect).TotalDays, 1) } else { $null }
 $updStatus = 'ok'
 if ($pendingReboot) { $updStatus = 'warn' }
 if ($null -ne $pendingUpdates -and $pendingUpdates -gt 10) { $updStatus = 'warn' }
 if ($failedUpdCount -gt 0) { $updStatus = 'warn' }
+if ($null -ne $wuDetectAgeDays -and $wuDetectAgeDays -gt 14) { $updStatus = 'warn' }
 $updRows = @(
     @('Last installed update', $(if ($hotfix) { "$($hotfix.HotFixID) - $($hotfix.InstalledOn.ToString('yyyy-MM-dd'))" } else { 'Unknown' }))
     @('Pending updates', $(if ($null -ne $pendingUpdates) { "$pendingUpdates" } elseif ($updTimedOut) { 'Unknown (search timed out)' } else { 'Unknown (could not check)' }))
     @('Reboot pending', $(if ($pendingReboot) { 'Yes' } else { 'No' }))
     @('Failed updates, last 30 days', "$failedUpdCount")
+    @('Last successful update scan', $(if ($wuDetect) { "$($wuDetect.ToString('yyyy-MM-dd HH:mm')) ($wuDetectAgeDays day(s) ago)" } else { 'Unknown (no scan on record)' }))
+    @('Last successful update install', $(if ($wuInstall) { $wuInstall.ToString('yyyy-MM-dd HH:mm') } else { 'Unknown (no install on record)' }))
 )
+if ($rebootReasons.Count -gt 0) { $updRows += @('Reboot reasons', ($rebootReasons -join '; ')) }
 if ($pendingTitles.Count -gt 0) {
     $short = @($pendingTitles | ForEach-Object { if ($_.Length -gt 100) { $_.Substring(0, 100) + '...' } else { $_ } })
     $updRows += @('Pending update titles', ($short -join '; '))
 }
 Add-Section 'Updates & reboot' $updStatus (TableHtml $updRows) @{
     lastUpdate = $(if ($hotfix) { "$($hotfix.HotFixID) $($hotfix.InstalledOn.ToString('yyyy-MM-dd'))" } else { $null })
-    pendingUpdates = $pendingUpdates; pendingTitles = @($pendingTitles); timedOut = $updTimedOut; rebootPending = $pendingReboot; failedUpdates30d = $failedUpdCount
+    pendingUpdates = $pendingUpdates; pendingTitles = @($pendingTitles); timedOut = $updTimedOut; rebootPending = $pendingReboot; rebootReasons = @($rebootReasons); failedUpdates30d = $failedUpdCount
+    lastDetectSuccess = $(if ($wuDetect) { $wuDetect.ToString('yyyy-MM-dd HH:mm') } else { $null }); detectAgeDays = $wuDetectAgeDays
+    lastInstallSuccess = $(if ($wuInstall) { $wuInstall.ToString('yyyy-MM-dd HH:mm') } else { $null })
 }
 
 # ---------- Network ----------
@@ -1001,6 +1030,253 @@ foreach ($c in $secChecks) {
 }
 Add-Section 'Security posture' $secStatus (TableHtml $secRows) @{ passCount = $secPass; failCount = $secFail; totalCount = $secChecks.Count }
 
+# ---------- Service-desk pack (v3.5) ----------
+# The checks behind the everyday tickets: printing, OneDrive, domain
+# trust, Group Policy, profile bloat, expiring certs, clock skew,
+# camera/mic for Teams calls. All read-only, all degrade gracefully.
+
+# ---------- Printers ----------
+$prnSvc = Safe { Get-Service -Name Spooler -ErrorAction Stop }
+$prnList = Safe { Get-Printer -ErrorAction Stop }
+$prnDefault = Safe { Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.Default } | Select-Object -First 1 }
+$prnStatus = 'ok'
+$prnRows = @()
+$prnJson = @{ spooler = $null; printerCount = $null; printers = @(); defaultPrinter = $null; stuckJobs = $null }
+$prnSpoolerRunning = ($prnSvc -and "$($prnSvc.Status)" -eq 'Running')
+$prnJson.spooler = if ($prnSvc) { "$($prnSvc.Status)" } else { $null }
+if (-not $prnSpoolerRunning) { $prnStatus = 'warn' }
+$prnRows += @('Print Spooler service', $(if ($prnSvc) { "$($prnSvc.Status) (start type $($prnSvc.StartType))" } else { 'Could not read' }))
+if ($prnList) {
+    $prnJson.printerCount = @($prnList).Count
+    $prnJson.printers = @($prnList | ForEach-Object { "$($_.Name)" })
+    $prnNames = @($prnList | Select-Object -First 10 | ForEach-Object { "$($_.Name)" })
+    $prnRows += @('Installed printers', "$(@($prnList).Count) - $($prnNames -join '; ')")
+} else {
+    $prnRows += @('Installed printers', 'None found, or could not read')
+}
+if ($prnDefault) {
+    $prnJson.defaultPrinter = "$($prnDefault.Name)"
+    $prnRows += @('Default printer', "$($prnDefault.Name)")
+}
+$prnStuck = @()
+if ($prnList -and $prnSpoolerRunning) {
+    foreach ($prn in $prnList) {
+        $prnJobs = Safe { Get-PrintJob -PrinterName $prn.Name -ErrorAction Stop }
+        foreach ($prnJob in @($prnJobs)) {
+            $prnJobAgeMin = if ($prnJob.SubmittedTime) { ($now - $prnJob.SubmittedTime).TotalMinutes } else { 0 }
+            if ("$($prnJob.JobStatus)" -match 'Error|Offline|PaperOut|Blocked|UserIntervention' -or $prnJobAgeMin -gt 60) {
+                $prnStuck += @{ printer = "$($prn.Name)"; document = "$($prnJob.DocumentName)"; status = "$($prnJob.JobStatus)"; ageMinutes = [math]::Round($prnJobAgeMin) }
+            }
+        }
+    }
+}
+$prnJson.stuckJobs = $prnStuck.Count
+if ($prnStuck.Count -gt 0) { $prnStatus = 'warn' }
+$prnRows += @('Stuck print jobs', "$($prnStuck.Count) (error state, or queued over 60 minutes)")
+foreach ($prnStuckJob in ($prnStuck | Select-Object -First 5)) {
+    $prnRows += @("Stuck on $($prnStuckJob.printer)", "$($prnStuckJob.document) - $($prnStuckJob.status), queued $($prnStuckJob.ageMinutes) minute(s)")
+}
+Add-Section 'Printers' $prnStatus (TableHtml $prnRows) $prnJson
+
+# ---------- OneDrive ----------
+# Honest limits: Windows has no clean OneDrive sync-state API a script
+# can read, so this reports what is knowable - process running, account
+# configured, known folders redirected - not "sync is healthy".
+$odProc = Safe { Get-Process -Name OneDrive -ErrorAction Stop }
+$odAccounts = Safe { Get-ChildItem 'HKCU:\Software\Microsoft\OneDrive\Accounts' -ErrorAction Stop }
+$odShellFolders = Safe { Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop }
+$odRedirected = @()
+if ($odShellFolders) {
+    foreach ($odFolderName in @('Desktop', 'Personal', 'My Pictures')) {
+        $odFolderPath = "$($odShellFolders.$odFolderName)"
+        if ($odFolderPath -match 'OneDrive') { $odRedirected += $odFolderName }
+    }
+}
+$odConfigured = ($odAccounts -and @($odAccounts).Count -gt 0)
+$odStatus = 'info'
+if ($odConfigured -and $odProc) { $odStatus = 'ok' }
+elseif ($odConfigured -and -not $odProc) { $odStatus = 'warn' }
+$odRows = @(
+    @('OneDrive process', $(if ($odProc) { 'Running' } else { 'Not running' }))
+    @('Account configured', $(if ($odConfigured) { "Yes ($( @($odAccounts).Count ) account(s))" } else { 'No' }))
+    @('Known folders redirected to OneDrive', $(if ($odRedirected.Count -gt 0) { $odRedirected -join ', ' } else { 'None detected' }))
+    @('Note', 'Sync health itself has no readable API; this shows process, account, and folder redirection only.')
+)
+Add-Section 'OneDrive' $odStatus (TableHtml $odRows) @{
+    processRunning = [bool]$odProc; accountConfigured = [bool]$odConfigured
+    accountCount = $(if ($odAccounts) { @($odAccounts).Count } else { 0 }); redirectedFolders = @($odRedirected)
+}
+
+# ---------- Domain trust ----------
+$domJoined = [bool]($cs -and $cs.PartOfDomain)
+$domRows = @()
+$domJson = @{ domainJoined = $domJoined; domain = $null; workgroup = $null; secureChannel = $null }
+if ($domJoined) {
+    $domJson.domain = "$($cs.Domain)"
+    $domTrust = Safe { Test-ComputerSecureChannel -ErrorAction Stop }
+    $domJson.secureChannel = if ($null -eq $domTrust) { $null } else { [bool]$domTrust }
+    $domStatus = if ($domTrust -eq $false) { 'bad' } elseif ($null -eq $domTrust) { 'warn' } else { 'ok' }
+    $domRows += @('Domain', "$($cs.Domain)")
+    $domRows += @('Secure channel (trust)', $(if ($domTrust -eq $true) { 'Healthy' } elseif ($domTrust -eq $false) { 'BROKEN - trust relationship failed' } else { 'Could not test (limited)' }))
+    Add-Section 'Domain trust' $domStatus (TableHtml $domRows) $domJson
+} else {
+    $domJson.workgroup = if ($cs) { "$($cs.Workgroup)" } else { $null }
+    $domRows += @('Domain', "Not domain-joined (workgroup: $($domJson.workgroup))")
+    $domRows += @('Note', 'Workgroup machine - domain trust and Group Policy checks do not apply.')
+    Add-Section 'Domain trust' 'info' (TableHtml $domRows) $domJson
+}
+
+# ---------- Group Policy last application ----------
+if ($domJoined) {
+    $gpoEvents = Safe {
+        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-GroupPolicy/Operational'; ProviderName = 'Microsoft-Windows-GroupPolicy'; Id = 1500, 1501, 1502 } `
+            -MaxEvents 20 -ErrorAction Stop
+    }
+    $gpoJson = @{ lastApplied = $null; ageDays = $null }
+    if ($gpoEvents) {
+        $gpoLatest = ($gpoEvents | Sort-Object TimeCreated -Descending | Select-Object -First 1)
+        $gpoAgeDays = [math]::Round(($now - $gpoLatest.TimeCreated).TotalDays, 1)
+        $gpoJson.lastApplied = $gpoLatest.TimeCreated.ToString('yyyy-MM-dd HH:mm')
+        $gpoJson.ageDays = $gpoAgeDays
+        $gpoStatus = if ($gpoAgeDays -gt 7) { 'warn' } else { 'ok' }
+        Add-Section 'Group Policy' $gpoStatus (TableHtml @(
+            @('Last successful computer policy', "$($gpoJson.lastApplied) ($gpoAgeDays day(s) ago)")
+        )) $gpoJson
+    } else {
+        Add-Section 'Group Policy' 'warn' '<p class="muted">No successful Group Policy application found in the event log (or could not read it).</p>' $gpoJson
+    }
+} else {
+    Add-Section 'Group Policy' 'info' '<p class="muted">Not domain-joined - Group Policy does not apply.</p>' @{ lastApplied = $null; ageDays = $null }
+}
+
+# ---------- User profile ----------
+$profList = Safe { Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { -not $_.Special } }
+$profCount = if ($profList) { @($profList).Count } else { $null }
+$profPath = $env:USERPROFILE
+$profSizeBytes = $null
+if ($profPath -and (Test-Path $profPath)) {
+    # Timeout-guarded like the disk scan: a huge profile is reported as
+    # not measured instead of stalling the whole check.
+    $profJob = Start-Job -ScriptBlock {
+        param($p)
+        $sum = (Get-ChildItem -Path $p -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
+        if ($null -eq $sum) { 0 } else { $sum }
+    } -ArgumentList $profPath
+    if (Wait-Job $profJob -Timeout 20) { $profSizeBytes = Receive-Job $profJob }
+    Remove-Job $profJob -Force -ErrorAction SilentlyContinue
+}
+$profRows = @(
+    @('Current profile', "$profPath")
+    @('Current profile size', $(if ($null -ne $profSizeBytes) { FmtGB $profSizeBytes } else { 'Not measured (too slow, 20s limit)' }))
+    @('Profiles on this PC', $(if ($null -ne $profCount) { "$profCount" } else { 'Unknown' }))
+)
+Add-Section 'User profile' 'info' (TableHtml $profRows) @{
+    profilePath = $profPath
+    profileSizeGB = $(if ($null -ne $profSizeBytes) { [math]::Round($profSizeBytes / 1GB, 2) } else { $null })
+    profileCount = $profCount
+}
+
+# ---------- Certificates ----------
+$certSoon = @()
+foreach ($certStore in @('Cert:\LocalMachine\My', 'Cert:\CurrentUser\My')) {
+    $certList = Safe { Get-ChildItem $certStore -ErrorAction Stop }
+    foreach ($certItem in @($certList)) {
+        if ($certItem.NotAfter -lt $now.AddDays(30)) {
+            $certSubject = "$($certItem.Subject)"
+            $certCn = [regex]::Match($certSubject, 'CN=([^,]+)')
+            if ($certCn.Success) { $certSubject = $certCn.Groups[1].Value }
+            $certSoon += @{
+                subject = $certSubject; store = $certStore
+                expires = $certItem.NotAfter.ToString('yyyy-MM-dd')
+                expired = [bool]($certItem.NotAfter -lt $now)
+                daysLeft = [math]::Round(($certItem.NotAfter - $now).TotalDays)
+            }
+        }
+    }
+}
+$certSoon = @($certSoon | Sort-Object { $_.expires })
+$certExpiredCount = @($certSoon | Where-Object { $_.expired }).Count
+$certStatus = if ($certSoon.Count -gt 0) { 'warn' } else { 'ok' }
+$certRows = @()
+if ($certSoon.Count -gt 0) {
+    $certRows += @('Expired or expiring within 30 days', "$($certSoon.Count) ($certExpiredCount already expired)")
+    foreach ($certEntry in ($certSoon | Select-Object -First 10)) {
+        $certWhen = if ($certEntry.expired) { "EXPIRED $($certEntry.expires)" } else { "expires $($certEntry.expires) ($($certEntry.daysLeft) day(s))" }
+        $certRows += @($certEntry.subject, "$certWhen - $($certEntry.store)")
+    }
+    if ($certSoon.Count -gt 10) { $certRows += @('More certificates', "$($certSoon.Count - 10) more (showing 10)") }
+} else {
+    $certRows += @('Certificates', 'None expired or expiring within 30 days (LocalMachine\My + CurrentUser\My)')
+}
+Add-Section 'Certificates' $certStatus (TableHtml $certRows) @{
+    expiredCount = $certExpiredCount; expiringSoonCount = $certSoon.Count; certificates = @($certSoon | Select-Object -First 10)
+}
+
+# ---------- Time sync ----------
+# Kerberos refuses logons past 5 minutes of clock skew, so offset is a
+# service-desk number, not trivia. w32tm phase offset is what Windows
+# itself reports.
+# /verbose is required: plain /query /status omits the Phase Offset
+# line on some builds (verified on the Dell, Dec 11 2026).
+$tsyncOut = Safe { (& w32tm.exe /query /status /verbose 2>&1 | Out-String) }
+$tsyncSource = $null; $tsyncLast = $null; $tsyncOffset = $null
+if ($tsyncOut) {
+    $tsyncSrcMatch = [regex]::Match($tsyncOut, 'Source:\s*(.+)')
+    if ($tsyncSrcMatch.Success) { $tsyncSource = $tsyncSrcMatch.Groups[1].Value.Trim() }
+    $tsyncLastMatch = [regex]::Match($tsyncOut, 'Last Successful Sync Time:\s*(.+)')
+    if ($tsyncLastMatch.Success) { $tsyncLast = $tsyncLastMatch.Groups[1].Value.Trim() }
+    $tsyncOffMatch = [regex]::Match($tsyncOut, 'Phase Offset:\s*(-?[\d\.]+)s')
+    if ($tsyncOffMatch.Success) { $tsyncOffset = Safe { [double]$tsyncOffMatch.Groups[1].Value } }
+}
+$tsyncAbs = if ($null -ne $tsyncOffset) { [math]::Abs($tsyncOffset) } else { $null }
+$tsyncStatus = 'ok'
+if ($null -eq $tsyncOffset) { $tsyncStatus = 'warn' }
+elseif ($tsyncAbs -gt 240) { $tsyncStatus = 'bad' }
+elseif ($tsyncAbs -gt 60) { $tsyncStatus = 'warn' }
+$tsyncRows = @(
+    @('Time source', $(if ($tsyncSource) { $tsyncSource } else { 'Unknown (w32tm could not be read)' }))
+    @('Last successful sync', $(if ($tsyncLast) { $tsyncLast } else { 'Unknown' }))
+    @('Phase offset', $(if ($null -ne $tsyncOffset) { "$tsyncOffset seconds" } else { 'Unknown' }))
+)
+if ($null -ne $tsyncAbs -and $tsyncAbs -gt 60) {
+    $tsyncRows += @('Note', 'Kerberos logons fail past 300 seconds (5 minutes) of clock skew.')
+}
+Add-Section 'Time sync' $tsyncStatus (TableHtml $tsyncRows) @{
+    source = $tsyncSource; lastSync = $tsyncLast; phaseOffsetSec = $tsyncOffset
+}
+
+# ---------- Camera + microphone (Teams-ticket check) ----------
+# -PresentOnly drops ghost devices (unplugged webcams/headsets Windows
+# still remembers); Status Unknown on a present device is not an error.
+$avCams = Safe { Get-PnpDevice -Class Camera, Image -PresentOnly -ErrorAction Stop }
+$avEndpoints = Safe { Get-PnpDevice -Class AudioEndpoint -PresentOnly -ErrorAction Stop }
+$avMics = @($avEndpoints | Where-Object { "$($_.FriendlyName)" -match 'Microphone|Mic\b|Mic ' })
+$avCamList = @($avCams)
+$avStatus = 'ok'
+if ($avCamList.Count -eq 0 -or $avMics.Count -eq 0) { $avStatus = 'warn' }
+if (@($avCamList | Where-Object { "$($_.Status)" -ne 'OK' -and "$($_.Status)" -ne 'Unknown' }).Count -gt 0) { $avStatus = 'warn' }
+if (@($avMics | Where-Object { "$($_.Status)" -ne 'OK' -and "$($_.Status)" -ne 'Unknown' }).Count -gt 0) { $avStatus = 'warn' }
+$avRows = @()
+if ($avCamList.Count -gt 0) {
+    foreach ($avCam in ($avCamList | Select-Object -First 5)) {
+        $avRows += @("Camera: $($avCam.FriendlyName)", "$($avCam.Status)")
+    }
+} else {
+    $avRows += @('Camera', 'None detected')
+}
+if ($avMics.Count -gt 0) {
+    foreach ($avMic in ($avMics | Select-Object -First 5)) {
+        $avRows += @("Microphone: $($avMic.FriendlyName)", "$($avMic.Status)")
+    }
+} else {
+    $avRows += @('Microphone', 'None detected')
+}
+Add-Section 'Camera & microphone' $avStatus (TableHtml $avRows) @{
+    cameras = @($avCamList | ForEach-Object { @{ name = "$($_.FriendlyName)"; status = "$($_.Status)" } })
+    microphones = @($avMics | ForEach-Object { @{ name = "$($_.FriendlyName)"; status = "$($_.Status)" } })
+}
+
 # ---------- Largest folders on the system drive (opt-in: -DiskScan) ----------
 # Read-only size scan. Each top-level folder gets up to 25 seconds; slow
 # folders are listed as not measured instead of stalling the whole check.
@@ -1064,6 +1340,10 @@ $data['overall'] = $overallText
 # Worst sections, for the verdict line
 $badNames = @($sections | Where-Object { $_.status -eq 'bad' } | ForEach-Object { $_.title })
 $warnNames = @($sections | Where-Object { $_.status -eq 'warn' } | ForEach-Object { $_.title })
+# Name lists in the JSON so the window compare strip can say what was
+# fixed and what is new since the last run.
+$data['problems'] = $badNames
+$data['attention'] = $warnNames
 $whyParts = @()
 if ($badNames.Count -gt 0) { $whyParts += 'Problems in: ' + ($badNames -join ', ') }
 if ($warnNames.Count -gt 0) { $whyParts += 'Needs attention: ' + ($warnNames -join ', ') }
@@ -1128,6 +1408,15 @@ if ($data['Battery'] -and $null -ne $data['Battery'].healthPct -and $data['Batte
 if ($def -and -not $def.realTime) { Add-Cause 'Defender real-time protection is off' 'Turn real-time protection back on.' }
 if ($data['Stopped automatic services'] -and $data['Stopped automatic services'].Count -gt 0) { Add-Cause "$($data['Stopped automatic services'].Count) automatic service(s) stopped" 'Check the named service - it may need a reinstall or a permission fix.' }
 if ($data['Failed scheduled tasks'] -and $data['Failed scheduled tasks'].Count -gt 0) { Add-Cause "$($data['Failed scheduled tasks'].Count) scheduled task(s) failing" 'Check the named task.' }
+if ($data['Time sync'] -and $null -ne $data['Time sync'].phaseOffsetSec -and [math]::Abs($data['Time sync'].phaseOffsetSec) -gt 60) { Add-Cause "Clock offset $($data['Time sync'].phaseOffsetSec) seconds" 'Time skew breaks Kerberos logons past 5 minutes. Check the time source, then resync (w32tm /resync).' }
+if ($data['Printers'] -and $data['Printers'].spooler -and $data['Printers'].spooler -ne 'Running') { Add-Cause "Print Spooler is $($data['Printers'].spooler)" 'Printing is down until the spooler runs. Start the Print Spooler service; if it keeps stopping, a bad driver or stuck job is usually why.' }
+if ($data['Printers'] -and $data['Printers'].stuckJobs -gt 0) { Add-Cause "$($data['Printers'].stuckJobs) stuck print job(s)" 'Clear the stuck job(s) from the print queue, then restart the Print Spooler if the queue does not drain.' }
+if ($data['Domain trust'] -and $data['Domain trust'].secureChannel -eq $false) { Add-Cause 'Domain trust (secure channel) is broken' 'The trust relationship failed - logons and Group Policy will fail. Reset the machine account password or rejoin the domain.' }
+if ($data['Group Policy'] -and $null -ne $data['Group Policy'].ageDays -and $data['Group Policy'].ageDays -gt 7) { Add-Cause "Group Policy last applied $($data['Group Policy'].ageDays) day(s) ago" 'Policy is stale. Check domain connectivity and the secure channel, then gpupdate /force.' }
+if ($data['Certificates'] -and $data['Certificates'].expiredCount -gt 0) { Add-Cause "$($data['Certificates'].expiredCount) expired certificate(s)" 'Expired certs break VPN, Wi-Fi, and app sign-in. Renew or remove the named certificate(s).' }
+if ($upd -and $null -ne $upd.detectAgeDays -and $upd.detectAgeDays -gt 14) { Add-Cause "No successful update scan in $($upd.detectAgeDays) day(s)" 'This PC is not checking for updates. Check the Windows Update service and WSUS/source reachability.' }
+if ($data['OneDrive'] -and $data['OneDrive'].accountConfigured -and -not $data['OneDrive'].processRunning) { Add-Cause 'OneDrive account configured but process not running' 'Files are not syncing. Start OneDrive and check for a sign-in or sync error.' }
+if ($data['Camera & microphone'] -and (@($data['Camera & microphone'].cameras).Count -eq 0 -or @($data['Camera & microphone'].microphones).Count -eq 0)) { Add-Cause 'Camera or microphone not detected' 'Teams/Zoom will fail. Check the privacy shutter, device manager, and Windows camera/microphone privacy settings.' }
 if ($causeRows.Count -eq 0) { $causeRows += @('No action needed from these findings', 'Everything checked came back clean, or nothing here points at a next step.') }
 Add-Section 'Likely causes' 'info' (TableHtml $causeRows) $causeJson
 
@@ -1178,7 +1467,7 @@ foreach ($s in $sections) {
     $label = @{ ok = 'OK'; warn = 'Attention'; bad = 'Problem'; info = 'Info' }[$s.status]
     $html += "<div class=`"card $($s.status)`"><h2>$(Html $s.title) <span class=`"pill $($s.status)`">$(Html $label)</span></h2>$($s.body)</div>`n"
 }
-$html += "<p class=`"foot`">WalkUp-Diagnostics.ps1 v3.4 | Sections marked 'limited' need admin rights. Event counts cover the last 7 days; 'Attention' at 1-5 errors and 'Problem' above 5 are triage heuristics, not a diagnosis. Crash, disk-error, memory-error, and failed-update counts cover 30 days. Health score is 100 minus 15 per problem section and 5 per attention section.</p></div></body></html>"
+$html += "<p class=`"foot`">WalkUp-Diagnostics.ps1 v3.5 | Sections marked 'limited' need admin rights. Event counts cover the last 7 days; 'Attention' at 1-5 errors and 'Problem' above 5 are triage heuristics, not a diagnosis. Crash, disk-error, memory-error, and failed-update counts cover 30 days. Health score is 100 minus 15 per problem section and 5 per attention section.</p></div></body></html>"
 
 $html | Out-File -FilePath $htmlPath -Encoding utf8
 $data | ConvertTo-Json -Depth 4 | Out-File -FilePath $jsonPath -Encoding utf8
@@ -1196,7 +1485,7 @@ function Summary-Detail([string]$Title) {
     switch -Wildcard ($Title) {
         'Drives' { if ($lowVol) { "$($lowVol.volume) $($lowVol.freePct)% free" } else { '' } }
         'Errors - last 7 days' { if ($null -ne $errCount7) { "$errCount7 critical + error events in 7 days" } else { '' } }
-        'Updates & reboot' { if ($upd) { "reboot $(if ($upd.rebootPending) { 'pending' } else { 'not needed' }), $($upd.failedUpdates30d) failed updates (30d)" } else { '' } }
+        'Updates & reboot' { if ($upd) { "reboot $(if ($upd.rebootPending) { 'pending' } else { 'not needed' })$(if ($upd.rebootReasons -and @($upd.rebootReasons).Count -gt 0) { " ($($upd.rebootReasons -join '; '))" } else { '' }), $($upd.failedUpdates30d) failed updates (30d)$(if ($null -ne $upd.detectAgeDays -and $upd.detectAgeDays -gt 14) { ", last update scan $($upd.detectAgeDays) day(s) ago" } else { '' })" } else { '' } }
         'Crashes - last 30 days' { $c = $data['Crashes - last 30 days']; if ($c -and $null -ne $c.crashCount30d) { "$($c.crashCount30d) blue screens (30d)" } else { '' } }
         'Disk errors - last 30 days' { $d = $data['Disk errors - last 30 days']; if ($d -and $null -ne $d.diskErrorCount30d) { "$($d.diskErrorCount30d) disk errors (30d)" } else { '' } }
         'Memory errors' { $m = $data['Memory errors']; if ($m -and $null -ne $m.wheaCount30d) { "$($m.wheaCount30d) hardware errors (30d)" } else { '' } }
@@ -1213,6 +1502,14 @@ function Summary-Detail([string]$Title) {
         'Disk speed' { $s = $data['Disk speed']; if ($s -and $s.mbPerSec) { "$($s.mbPerSec) MB/s" } else { '' } }
         'Security posture' { $s = $data['Security posture']; if ($s) { "$($s.passCount) of $($s.totalCount) checks pass" } else { '' } }
         'Largest folders*' { $f = $data[$Title]; if ($f -and $f.folders -and $f.folders.Count -gt 0) { "largest: $($f.folders[0].path) $($f.folders[0].sizeGB) GB" } else { '' } }
+        'Printers' { $p = $data['Printers']; if ($p) { "spooler $($p.spooler), $($p.printerCount) printer(s), $($p.stuckJobs) stuck job(s)" } else { '' } }
+        'OneDrive' { $o = $data['OneDrive']; if ($o) { if (-not $o.accountConfigured) { 'no account configured' } elseif (-not $o.processRunning) { 'account configured, process not running' } else { 'running' } } else { '' } }
+        'Domain trust' { $d = $data['Domain trust']; if ($d) { if (-not $d.domainJoined) { "workgroup ($($d.workgroup))" } elseif ($d.secureChannel -eq $false) { "secure channel BROKEN ($($d.domain))" } elseif ($null -eq $d.secureChannel) { "secure channel could not be tested ($($d.domain))" } else { "healthy ($($d.domain))" } } else { '' } }
+        'Group Policy' { $g = $data['Group Policy']; if ($g -and $null -ne $g.ageDays) { "last applied $($g.ageDays) day(s) ago" } else { 'no successful application on record' } }
+        'User profile' { $p = $data['User profile']; if ($p) { "$(if ($null -ne $p.profileSizeGB) { "$($p.profileSizeGB) GB" } else { 'size not measured' }), $($p.profileCount) profile(s) on PC" } else { '' } }
+        'Certificates' { $c = $data['Certificates']; if ($c) { "$($c.expiredCount) expired, $($c.expiringSoonCount) expired/expiring within 30 days" } else { '' } }
+        'Time sync' { $t = $data['Time sync']; if ($t -and $null -ne $t.phaseOffsetSec) { "offset $($t.phaseOffsetSec)s, source $($t.source)" } else { 'could not read w32tm' } }
+        'Camera & microphone' { $a = $data['Camera & microphone']; if ($a) { "$(@($a.cameras).Count) camera(s), $(@($a.microphones).Count) microphone(s)" } else { '' } }
         default { '' }
     }
 }

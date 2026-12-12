@@ -40,7 +40,7 @@
 # cannot run; the window only checks and reports. Use this when IT
 # approves the read-only check first and wants the cleanup actions
 # held back until the pilot proves out.
-# Version: 1.4
+# Version: 1.5
 
 param([switch]$CheckOnly)
 
@@ -347,6 +347,21 @@ function Get-CompareText {
         return 'Could not read the last two reports to compare.'
     }
     $lines = @()
+    # Fixed/new since last run, from the problem+attention name lists
+    # (engine v3.5+; older reports do not carry them, so skip cleanly).
+    if ($null -ne $new.problems -or $null -ne $new.attention) {
+        if ($null -ne $old.problems -or $null -ne $old.attention) {
+            $newFlagged = @(@($new.problems) + @($new.attention) | Where-Object { $_ })
+            $oldFlagged = @(@($old.problems) + @($old.attention) | Where-Object { $_ })
+            $fixedNames = @($oldFlagged | Where-Object { $newFlagged -notcontains $_ })
+            $newNames = @($newFlagged | Where-Object { $oldFlagged -notcontains $_ })
+            $fixedText = "$($fixedNames.Count) fixed"
+            if ($fixedNames.Count -gt 0) { $fixedText += " ($($fixedNames -join ', '))" }
+            $newText = "$($newNames.Count) new"
+            if ($newNames.Count -gt 0) { $newText += " ($($newNames -join ', '))" }
+            $lines += "Since last run: $fixedText, $newText"
+        }
+    }
     if ($new.overall -ne $old.overall) { $lines += "Verdict: $($old.overall) -> $($new.overall)" }
     $ne = $new.'Errors - last 7 days'.errorCount7d; $oe = $old.'Errors - last 7 days'.errorCount7d
     if ($null -ne $ne -and $null -ne $oe -and $ne -ne $oe) { $lines += "Errors (7d): $oe -> $ne" }
