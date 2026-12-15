@@ -1,5 +1,9 @@
 # Walk-Up Diagnostics
 ![walk-up-diagnostics screenshot](docs/screenshots/walk-up-diagnostics.png)
+## How to use
+
+**[Step-by-step walkthrough with pictures](docs/WALKTHROUGH.md)**
+
 
 
 [![CI](https://github.com/JoshuaPopps/walk-up-diagnostics/actions/workflows/ci.yml/badge.svg)](https://github.com/JoshuaPopps/walk-up-diagnostics/actions/workflows/ci.yml)
