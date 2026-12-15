@@ -1,4 +1,6 @@
 # Walk-Up Diagnostics
+![walk-up-diagnostics screenshot](docs/screenshots/walk-up-diagnostics.png)
+
 
 [![CI](https://github.com/JoshuaPopps/walk-up-diagnostics/actions/workflows/ci.yml/badge.svg)](https://github.com/JoshuaPopps/walk-up-diagnostics/actions/workflows/ci.yml)
 
